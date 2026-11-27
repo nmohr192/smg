@@ -11,7 +11,6 @@ use axum::{
     response::Response,
 };
 use futures::{future::Either, FutureExt};
-use openai_protocol::common::CachePartition;
 use parking_lot::Mutex;
 use smg_worker::{
     health::overload::{BRANCH_ALL_OVERLOADED_FALLBACK, STAGE_SELECTION},
@@ -23,6 +22,7 @@ use smg_worker::{
 use tracing::{debug, error, warn};
 
 use super::{
+    cache_partition::{self, CachePartitionDemand},
     context_length::{output_budget, pair_context_length},
     helpers,
     pd_protocol::{EncodeHandoff, PdProtocol},
@@ -109,6 +109,8 @@ enum EpdSelectionFailure {
     /// Grand Central places the gateway's requests, and it places no
     /// encoder: a request that carries an encode item is not served.
     EncodeUnderGrandCentral,
+    /// No pair gives the request's cache partition fields to its engines.
+    CachePartitionUnsupported(CachePartitionDemand),
 }
 
 impl PrefillCandidateError for EpdSelectionFailure {
@@ -124,6 +126,8 @@ impl PrefillCandidateError for EpdSelectionFailure {
 enum PdSelectionFailure {
     Placement(Box<PairFailure>),
     NoVisionCapablePrefill,
+    /// No pair gives the request's cache partition fields to its engines.
+    CachePartitionUnsupported(CachePartitionDemand),
     Context(Box<Response>),
 }
 
@@ -431,6 +435,9 @@ struct SelectionInputs<'a> {
     /// the side of the pipeline pin the plan carries) from the inputs and
     /// their vision demands from `PairDemands` in the pair selection.
     media: MediaDemands,
+    /// The cache partition fields the request carries: each worker that
+    /// builds or runs it must give them to its engine.
+    partition: CachePartitionDemand,
     wire: Option<WireConstraint>,
     model_id: &'a str,
 }
@@ -473,13 +480,20 @@ impl<'a> SelectionInputs<'a> {
         // (`decode_side_needs_vision`).
         let refs_stripped_decode =
             stage.refs_stripped_decode(media_refs, language_model_reads_grids);
+        // The fields that the gRPC wire forwards split affinity, as on the
+        // HTTP path. Names match the engine's KV-event namespace. Internal
+        // LoRA IDs stay isolated too, but cannot match name-keyed events
+        // without a name mapping.
+        let forwarded = cache_partition::request_partition(&input.request_type);
+        let partition = CachePartitionDemand::of(&forwarded);
         let demand = PairDemands::new(
             stage.prefill_side_needs_vision(needs_vision),
             stage.decode_side_needs_vision(&input.request_type, intermediate, media_refs),
         )
         .with_media_refs(media_refs, media_refs_pipeline, media_refs_hints)
         .with_refs_stripped_decode(refs_stripped_decode)
-        .with_context(context_requirements);
+        .with_context(context_requirements)
+        .with_partition(partition);
 
         let text = prep.routing_text();
 
@@ -498,16 +512,7 @@ impl<'a> SelectionInputs<'a> {
             || stage
                 .policy_registry
                 .any_policy_needs_request_text_with_tokens(headers);
-        // Only LoRA selection is forwarded; salts and extra_key still are
-        // not, so they must not split affinity on the tokenized wire. Names
-        // match the engine's KV-event namespace. Internal IDs stay isolated
-        // too, but cannot match name-keyed events without a name mapping.
-        let lora_adapter = input.request_type.lora_adapter();
-        let cache_namespace = CacheNamespace::derive(&CachePartition {
-            cache_salt: None,
-            extra_key: None,
-            lora_path: lora_adapter,
-        });
+        let cache_namespace = CacheNamespace::derive(&forwarded);
         let media = MediaDemands {
             media_refs,
             vision: needs_vision,
@@ -546,6 +551,7 @@ impl<'a> SelectionInputs<'a> {
             keep_text,
             cache_namespace,
             media,
+            partition,
             wire,
             model_id,
         }
@@ -578,6 +584,7 @@ impl<'a> SelectionInputs<'a> {
             needs_vision: self.needs_vision,
             decode_needs_vision: self.demand.decode,
             language_model_reads_grids: self.language_model_reads_grids,
+            cache_partition: self.partition,
         }
     }
 
@@ -637,9 +644,11 @@ impl WorkerSelectionStage {
         // regular mode awaits nothing.
         let model_id = inputs.model_id;
         let media = inputs.media;
+        let partition = inputs.partition;
         let context_requirements = inputs.context_requirements;
         let wire = inputs.wire;
         let accepts_refs = |worker: &dyn Worker| media.accepts_refs(worker);
+        let meets_partition = |worker: &dyn Worker| partition.met_by(worker);
         let placement = inputs.placement(inputs.media_refs.then_some(&accepts_refs));
         let sticky_key = ctx.state.sticky_key.as_deref();
         let (workers, prefill_guard) = match self.mode {
@@ -648,7 +657,9 @@ impl WorkerSelectionStage {
                     model_id,
                     context_requirements,
                     media,
-                    None,
+                    partition
+                        .any()
+                        .then_some(&meets_partition as CandidateFilter<'_>),
                     inputs.text,
                     inputs.tokens(),
                     inputs.headers,
@@ -664,6 +675,7 @@ impl WorkerSelectionStage {
                             model_id,
                             wire,
                             media,
+                            partition,
                             context_requirements,
                             miss,
                         ));
@@ -730,6 +742,7 @@ impl WorkerSelectionStage {
                                 encode: media,
                                 decode_vision: inputs.demand.decode,
                                 image_fanout: ctx.state.image_anchor.is_some(),
+                                partition,
                             },
                             // This mode captures no context requirements, so
                             // this call reads the budget off the body. The
@@ -799,6 +812,7 @@ impl WorkerSelectionStage {
                 return Err(err.into_response());
             }
         }
+        ensure_selection_meets_partition(&workers, partition, model_id)?;
 
         ctx.state.workers = Some(workers);
         Ok(())
@@ -880,9 +894,11 @@ impl WorkerSelectionStage {
         // that decision.
         let ledger = &ctx.ledger;
         let decided_on = ctx.constraint_decided_on;
+        let partition = ctx.routing.cache_partition;
         let admits = |worker: &dyn Worker| {
             ledger.admits(worker)
                 && decided_on.is_none_or(|decoding| decoding.decides_alike(worker))
+                && partition.met_by(worker)
         };
 
         let workers = match self.mode {
@@ -907,6 +923,7 @@ impl WorkerSelectionStage {
                             model_id,
                             wire,
                             media,
+                            partition,
                             context_requirements,
                             miss,
                         ))
@@ -957,7 +974,8 @@ impl WorkerSelectionStage {
                         )
                         .with_media_refs(media_refs, ctx.wire.pipeline, ctx.wire.hints)
                         .with_refs_stripped_decode(media.refs_stripped_decode)
-                        .with_context(context_requirements),
+                        .with_context(context_requirements)
+                        .with_partition(partition),
                         restated,
                     )
                     .await?;
@@ -965,6 +983,7 @@ impl WorkerSelectionStage {
                 disaggregated(pair)
             }
         };
+        ensure_selection_meets_partition(&workers, partition, model_id)?;
 
         ctx.workers = Some(workers);
         Ok(())
@@ -1030,7 +1049,10 @@ impl WorkerSelectionStage {
                 request.wire,
                 refs_stripped_decode,
             );
-            if !alike || !request.ledger.admits(worker) {
+            if !alike
+                || !request.ledger.admits(worker)
+                || !request.routing.cache_partition.met_by(worker)
+            {
                 return false;
             }
             if same_worker(first.worker(), worker) {
@@ -1258,6 +1280,9 @@ impl WorkerSelectionStage {
                     EpdSelectionFailure::EncodeUnderGrandCentral => {
                         return self.encode_under_grand_central(model_id)
                     }
+                    EpdSelectionFailure::CachePartitionUnsupported(partition) => {
+                        return partition.refusal(model_id, "prefill/decode pairs that meet the other demands")
+                    }
                     EpdSelectionFailure::Unavailable => {}
                 }
                 // Encode is a demanded role only when the request carries
@@ -1476,6 +1501,9 @@ struct PairDemands {
     /// only the pairs whose workers apply them
     /// ([`multimodal::worker_applies_hints`]), as they count the pin's.
     hints: bool,
+    /// The cache partition fields the request carries, which both sides
+    /// must give to their engines.
+    partition: CachePartitionDemand,
 }
 
 impl PairDemands {
@@ -1491,6 +1519,7 @@ impl PairDemands {
             pipeline: PipelinePin::Any,
             refs_stripped_decode: false,
             hints: false,
+            partition: CachePartitionDemand::default(),
         }
     }
 
@@ -1534,6 +1563,11 @@ impl PairDemands {
     /// Context bounds shared by both token-processing sides, never the encoder.
     fn with_context(self, context: ContextRequirements) -> Self {
         Self { context, ..self }
+    }
+
+    /// The cache partition fields of the request, for both sides.
+    fn with_partition(self, partition: CachePartitionDemand) -> Self {
+        Self { partition, ..self }
     }
 
     /// The demand on the side `worker` serves.
@@ -1808,6 +1842,25 @@ fn selection_runtime(workers: &WorkerSelection) -> RuntimeType {
     }
 }
 
+/// Refuse a selection with a worker that does not give the request's cache
+/// partition fields to its engine. Each selection path filters by the same
+/// rule. This check is a backstop for a later path that skips the filter.
+/// A field must never reach a worker that drops it.
+fn ensure_selection_meets_partition(
+    workers: &WorkerSelection,
+    partition: CachePartitionDemand,
+    model_id: &str,
+) -> Result<(), Response> {
+    if workers
+        .workers()
+        .all(|worker| partition.met_by(worker.as_ref()))
+    {
+        Ok(())
+    } else {
+        Err(partition.refusal(model_id, "selected workers"))
+    }
+}
+
 impl WorkerSelectionStage {
     /// The regular pool's workers on `wire` that take `media`, as the wire
     /// reads it, healthy or not.
@@ -1832,21 +1885,29 @@ impl WorkerSelectionStage {
 
     /// Judge capacity over the same wire and media candidates, before health.
     /// A sufficiently large but unavailable worker never yields a false 400.
-    /// A request's own 400, for its media or its context, keeps its rank
-    /// ahead of what the placement said of the miss (`miss`), which is
-    /// judged with the fitting workers ([`placement::miss_failure`]).
+    /// A pool with capable workers but none that gives the request's cache
+    /// partition fields to its engine is the request's own 400.
+    /// A request's own 400, for its media, its cache partition or its
+    /// context, keeps its rank ahead of what the placement said of the miss
+    /// (`miss`), which is judged with the fitting workers
+    /// ([`placement::miss_failure`]).
     fn context_selection_failure(
         &self,
         model_id: &str,
         wire: Option<WireConstraint>,
         media: MediaDemands,
+        partition: CachePartitionDemand,
         context: ContextRequirements,
         miss: placement::SingleMiss,
     ) -> Response {
         let media = media.with_wire(wire);
-        let capable = self.capable_regular(model_id, wire, media);
+        let mut capable = self.capable_regular(model_id, wire, media);
         if capable.is_empty() {
             return self.selection_failure(model_id, &[WorkerType::Regular], wire, media);
+        }
+        capable.retain(|worker| partition.met_by(worker.as_ref()));
+        if capable.is_empty() {
+            return partition.refusal(model_id, "workers");
         }
         if let Some(refusal) = unheld_by(&capable, context, model_id) {
             return refusal;
@@ -2193,6 +2254,9 @@ impl WorkerSelectionStage {
             PdSelectionFailure::Context(response) => *response,
             PdSelectionFailure::NoVisionCapablePrefill => {
                 self.vision_refusal(model_id, "prefill workers")
+            }
+            PdSelectionFailure::CachePartitionUnsupported(partition) => {
+                partition.refusal(model_id, "prefill/decode pairs that meet the other demands")
             }
         }
     }
@@ -2714,8 +2778,26 @@ impl WorkerSelectionStage {
         {
             return Err(PdSelectionFailure::NoVisionCapablePrefill);
         }
+        // Both sides must give the request's cache partition fields to their
+        // engines. The pair must also meet the prefill vision demand above.
+        // When pairs exist but none meets both, the answer is a 400. A 503
+        // would make the client retry for ever.
+        let partition = demand.partition;
+        let takes_refs_and_vision = |worker: &dyn Worker| {
+            takes_refs(worker) && (!demand.prefill || prefill_vision_capable(worker))
+        };
+        if partition.any()
+            && pair_admitted_by(pairs, wire, &takes_refs_and_vision)
+            && !pair_admitted_by(pairs, wire, &|worker: &dyn Worker| {
+                takes_refs_and_vision(worker) && partition.met_by(worker)
+            })
+        {
+            return Err(PdSelectionFailure::CachePartitionUnsupported(partition));
+        }
         let caller = inputs.candidate_filter;
-        let admitted = move |worker: &dyn Worker| caller.is_none_or(|accepts| accepts(worker));
+        let admitted = move |worker: &dyn Worker| {
+            caller.is_none_or(|accepts| accepts(worker)) && partition.met_by(worker)
+        };
         let with_vision = move |worker: &dyn Worker| {
             (!demand.on(worker) || vision_capable(worker)) && admitted(worker)
         };
@@ -2726,6 +2808,8 @@ impl WorkerSelectionStage {
             Some(&with_vision)
         } else if demand.prefill {
             Some(&prefill_with_vision)
+        } else if partition.any() {
+            Some(&admitted)
         } else {
             inputs.candidate_filter
         };
@@ -2733,6 +2817,7 @@ impl WorkerSelectionStage {
         // a failed large worker does not make the client's prompt oversized.
         let takes_media = |worker: &dyn Worker| {
             takes_refs(worker)
+                && partition.met_by(worker)
                 && (!demand.prefill || prefill_vision_capable(worker))
                 && (!require_decode_vision || !demand.on(worker) || vision_capable(worker))
         };
@@ -2924,13 +3009,31 @@ impl WorkerSelectionStage {
         if demand.decode_vision && ec_pair_exists && !vision_pair_exists {
             return Err(EpdSelectionFailure::DecodeVisionUnsupported);
         }
+        // The encoders take no cache partition field; the pair takes them all.
+        // The pair must also meet the decode vision demand above.
+        let partition = demand.partition;
+        let applies = |worker: &dyn Worker| registered_ec(worker) && partition.met_by(worker);
+        if partition.any()
+            && ec_pair_exists
+            && !pair_admitted_by(&pairs, demand.wire, &|worker| {
+                applies(worker) && (!demand.decode_vision || decode_vision(worker))
+            })
+        {
+            return Err(EpdSelectionFailure::CachePartitionUnsupported(partition));
+        }
         // Unknown reference identities may be grid-free. Prefer a vision D
         // when registered, but retain the stripped-hash path otherwise; the
         // post-encode dispatch check rejects actual grids before sending P/D.
+        // Only a pair that applies the request's fields counts.
         let prefer_vision = demand.decode_vision
-            || (demand.encode.media_refs && demand.encode.vision && vision_pair_exists);
+            || (demand.encode.media_refs
+                && demand.encode.vision
+                && pair_admitted_by(&pairs, demand.wire, &|worker| {
+                    applies(worker) && decode_vision(worker)
+                }));
         let eligible_for = |encoders: &[Arc<dyn Worker>], worker: &dyn Worker| {
             (!prefer_vision || decode_vision(worker))
+                && partition.met_by(worker)
                 && (!needs_encode || encoders.iter().any(|e| compatible(e, worker)))
         };
         let mut fallback_encode = Vec::new();
@@ -3062,6 +3165,8 @@ struct EpdDemands {
     encode: MediaDemands,
     decode_vision: bool,
     image_fanout: bool,
+    /// The cache partition fields the request carries, for the pair.
+    partition: CachePartitionDemand,
 }
 
 /// A configured connector must explicitly support the selected E/P role.
@@ -3282,6 +3387,7 @@ impl SelectionBench {
 #[cfg(test)]
 mod tests {
     mod lora;
+    mod partition;
     mod rank;
 
     use std::{
@@ -4011,6 +4117,9 @@ mod tests {
             }
             Err(PdSelectionFailure::NoVisionCapablePrefill) => {
                 panic!("a request no island holds is a 400 at selection, not a vision refusal")
+            }
+            Err(PdSelectionFailure::CachePartitionUnsupported(_)) => {
+                panic!("a request with no cache partition field is not refused for one")
             }
         }
 
@@ -4819,6 +4928,7 @@ mod tests {
                 needs_vision: false,
                 decode_needs_vision: false,
                 language_model_reads_grids: true,
+                cache_partition: CachePartitionDemand::default(),
             },
             wire,
             constraint_decided_on: None,
@@ -5721,6 +5831,7 @@ mod tests {
                         },
                         decode_vision: false,
                         image_fanout: true,
+                        partition: CachePartitionDemand::default(),
                     },
                     None,
                 )
@@ -5809,6 +5920,7 @@ mod tests {
             },
             decode_vision: false,
             image_fanout: items,
+            partition: CachePartitionDemand::default(),
         };
         let item = [vec![1]];
 
@@ -6030,6 +6142,7 @@ mod tests {
                         },
                         decode_vision: false,
                         image_fanout: true,
+                        partition: CachePartitionDemand::default(),
                     },
                     None,
                 )
@@ -6112,6 +6225,7 @@ mod tests {
                         },
                         decode_vision: false,
                         image_fanout: false,
+                        partition: CachePartitionDemand::default(),
                     },
                     None,
                 )
@@ -6272,6 +6386,7 @@ mod tests {
                             },
                             decode_vision: true,
                             image_fanout,
+                            partition: CachePartitionDemand::default(),
                         },
                         None,
                     )
@@ -6323,6 +6438,7 @@ mod tests {
                         },
                         decode_vision: true,
                         image_fanout: false,
+                        partition: CachePartitionDemand::default(),
                     },
                     None,
                 )
@@ -6521,6 +6637,7 @@ mod tests {
                         },
                         decode_vision: grids,
                         image_fanout: false,
+                        partition: CachePartitionDemand::default(),
                     },
                     None,
                 );
@@ -6563,6 +6680,7 @@ mod tests {
                                 },
                                 decode_vision: grids,
                                 image_fanout: false,
+                                partition: CachePartitionDemand::default(),
                             },
                             None
                         ),
@@ -6581,6 +6699,7 @@ mod tests {
                         },
                         decode_vision: false,
                         image_fanout: false,
+                        partition: CachePartitionDemand::default(),
                     };
                     assert!(
                         stage
@@ -7323,6 +7442,7 @@ mod tests {
                     encode: HINTED_REFS,
                     decode_vision: false,
                     image_fanout: false,
+                    partition: CachePartitionDemand::default(),
                 },
                 None,
             );
@@ -7400,6 +7520,7 @@ mod tests {
                     encode: HINTED_REFS,
                     decode_vision: false,
                     image_fanout: false,
+                    partition: CachePartitionDemand::default(),
                 },
                 None,
             );
@@ -8329,6 +8450,7 @@ mod tests {
                 pipeline: PipelinePin::Any,
                 refs_stripped_decode: false,
                 hints: false,
+                partition: CachePartitionDemand::default(),
             },
             "a single-sample image: the prefill side takes the pixels, the decode side is stripped"
         );
@@ -8342,6 +8464,7 @@ mod tests {
                 pipeline: PipelinePin::Any,
                 refs_stripped_decode: false,
                 hints: false,
+                partition: CachePartitionDemand::default(),
             },
             "what the decode side cannot run without the encoder, the prefill side cannot either"
         );
@@ -11686,6 +11809,7 @@ mod tests {
                 },
                 decode_vision: false,
                 image_fanout: false,
+                partition: CachePartitionDemand::default(),
             },
             None,
         );
@@ -11723,6 +11847,7 @@ mod tests {
                 },
                 decode_vision: false,
                 image_fanout: false,
+                partition: CachePartitionDemand::default(),
             },
             None,
         );
@@ -11777,6 +11902,7 @@ mod tests {
                     },
                     decode_vision: false,
                     image_fanout: false,
+                    partition: CachePartitionDemand::default(),
                 },
                 None,
             )
@@ -11836,6 +11962,7 @@ mod tests {
                     },
                     decode_vision: false,
                     image_fanout: false,
+                    partition: CachePartitionDemand::default(),
                 },
                 None,
             )
@@ -11876,6 +12003,7 @@ mod tests {
                         },
                         decode_vision: false,
                         image_fanout: false,
+                        partition: CachePartitionDemand::default(),
                     },
                     None,
                 )
