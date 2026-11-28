@@ -93,7 +93,7 @@ use crate::{
         },
         lease_events,
         records::PoolRecords,
-        view::{fingerprint, Identity, Phase, RequestFacts, Role, Session},
+        view::{fingerprint, Identity, Phase, RequestFacts, Role, Session, WorkerId},
         EncodeLists, PairLists,
     },
     stages::lifecycle::Lifecycle,
@@ -101,7 +101,10 @@ use crate::{
         memory::HeldPair, DecodeIssue, DecodeSide, LeaseRecord, LeaseRefused, LeaseState,
         MemoryStore, PickRecord, StoreSnapshot,
     },
-    tracking::lease::{Lease, LeaseId, LeaseKind, Side},
+    tracking::{
+        in_flight::WorkerSlot,
+        lease::{Lease, LeaseId, LeaseKind, Side},
+    },
     worker_host::{Members, Objects, OpenAdmission},
 };
 
@@ -1070,7 +1073,9 @@ fn record_of(
 /// # Errors
 ///
 /// The store's refusal: it stands under another term, or mints no id
-/// under this one.
+/// under this one. [`LeaseRefused::NoMember`] for a pick that is no
+/// member of the store ([`filed_side`]), where the store stands under
+/// the record's term ([`no_member`]): nothing is filed for it.
 pub(crate) fn issue(
     store: &MemoryStore,
     world: &StoreSnapshot,
@@ -1105,12 +1110,13 @@ pub(crate) fn issue(
         }
     };
     // The slot of the pick's count, as the decision's world names it. A
-    // member the worker objects list ahead of that world, inside its
-    // registration window, is read in the table its write filed it in:
-    // its lease books its count as any other's does.
-    let booked = world
-        .booked_of(first.id)
-        .or_else(|| store.filed_slot(first.id));
+    // pick that world does not name takes the slower road
+    // ([`filed_side`]): a member inside its registration window is found
+    // there, and a pick that is no member of the store is filed no lease.
+    let booked = match world.booked_of(first.id) {
+        found @ Some(_) => found,
+        None => filed_side(store, first.id, record.term, false)?,
+    };
     // A keyed pick's lease counts for its key, whatever rule placed it and
     // whatever the rule did with the pin: one more of the key's requests
     // on the worker it lands on. A pick with no key reads no session.
@@ -1121,6 +1127,63 @@ pub(crate) fn issue(
     }?;
     front.count_shadow(said);
     Ok(Some(lease))
+}
+
+/// The slot of the count of `target`, a side of a decision's pick that
+/// the decision's world does not name, by the store's slower lookup
+/// ([`MemoryStore::filed_slot`]): its table of joined members, then the
+/// world that stands. A member the worker objects list ahead of the
+/// decision's world, inside its registration window, is found there, and
+/// its lease books its count as any other's does. A target that lookup
+/// does not name either is no member of the store. The worker objects
+/// list such a target inside a removal, behind the store's write and
+/// ahead of the object's end.
+///
+/// A side that is issued on no member is refused ([`no_member`]), and
+/// nothing is filed for it. A pair's decode that is filed `chosen` books
+/// nothing: it is filed with no slot.
+///
+/// Out of line and cold: a side the decision's world names holds no part
+/// of it. Its issuer tests that world's answer and nothing more, and
+/// reads the term off the record it built on this road alone.
+#[cold]
+#[inline(never)]
+fn filed_side(
+    store: &MemoryStore,
+    target: WorkerId,
+    term: u64,
+    chosen: bool,
+) -> Result<Option<WorkerSlot>, LeaseRefused> {
+    let filed = store.filed_slot(target);
+    if filed.is_none() && !chosen {
+        return Err(no_member(store, term));
+    }
+    Ok(filed)
+}
+
+/// The refusal of a single's or a pair's side that is issued on no member
+/// of the store ([`filed_side`]). The store's word on `term`, the
+/// record's, comes first, read where an issue of this decider reads it:
+/// under the turn of the decider's own file
+/// ([`MemoryStore::acting_term`]). A store that stands under another term
+/// refuses the pick by that, as it refuses a member's. Under the store's
+/// own term the answer is [`LeaseRefused::NoMember`]. No id is minted for
+/// the pick, so a term whose ids are spent is not told of it.
+fn no_member(store: &MemoryStore, term: u64) -> LeaseRefused {
+    let stands = store.acting_term();
+    if term > stands {
+        LeaseRefused::TermAhead {
+            lease: term,
+            store: stands,
+        }
+    } else if term < stands {
+        LeaseRefused::Unminted {
+            lease: term,
+            store: stands,
+        }
+    } else {
+        LeaseRefused::NoMember
+    }
 }
 
 /// Files the two leases of a pair's pick, as [`issue`] files a single's:
@@ -1197,10 +1260,20 @@ pub(crate) fn issue_pair(
         tokens,
         target_index: 0,
     };
-    // Each side's slot as a single's is found. The store books none for a
-    // side filed chosen: the dispatch that names it books its worker.
-    let slot = |id| world.booked_of(id).or_else(|| store.filed_slot(id));
-    let slots = [slot(first.id), slot(chosen.decode_id)];
+    // Each side's slot as a single's is found, and a side that is issued
+    // with none is refused as a single's pick is ([`filed_side`]): nothing
+    // is filed for either side. The store books none for a side filed
+    // chosen: the dispatch that names it books its worker, where the store
+    // names one then.
+    let prefill = match world.booked_of(first.id) {
+        found @ Some(_) => found,
+        None => filed_side(store, first.id, record.term, false)?,
+    };
+    let decode = match world.booked_of(chosen.decode_id) {
+        found @ Some(_) => found,
+        None => filed_side(store, chosen.decode_id, record.term, later)?,
+    };
+    let slots = [prefill, decode];
     let told = |lease: &Lease| stages.on_decision_issued(lease, decision);
     let lease = store.issue_decided_pair(record, side, slots, told)?;
     Ok(Some((lease, (!later).then(|| side.lease(&lease)))))
@@ -1369,6 +1442,43 @@ pub(crate) fn decide_decode(
     Ok((decision, booked))
 }
 
+/// Why a decode call's issue filed nothing for its pick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DecodeUnissued {
+    /// The lease refuses the call: it moved since the call's first test.
+    Lease(DecodeRefused),
+    /// The pick is no member of the store ([`filed_decode`]). That is no
+    /// refusal of the call: the pick goes on with no lease, as a single's
+    /// does ([`LeaseRefused::NoMember`]).
+    NoMember,
+}
+
+/// [`filed_side`] for a decode call's pick: the slot of the count of
+/// `target`, a decode the decision's world does not name, by the store's
+/// slower lookup. A decode that lookup does not name either is no member
+/// of the store, and nothing is issued for it. The lease's own test is run
+/// again first ([`MemoryStore::decode_refused`]), as the file runs it at
+/// an issue: a lease that moved under the decision refuses the call under
+/// its own reason, whatever was picked.
+///
+/// Out of line and cold: a decode the decision's world names holds no
+/// part of it.
+#[cold]
+#[inline(never)]
+fn filed_decode(
+    store: &MemoryStore,
+    taken: &DecisionCall<'_, Checked>,
+    lease: LeaseId,
+    target: WorkerId,
+) -> Result<Option<WorkerSlot>, DecodeUnissued> {
+    let filed = store.filed_slot(target);
+    if filed.is_none() {
+        let moved = store.decode_refused(taken.gateway, lease);
+        return Err(moved.map_or(DecodeUnissued::NoMember, DecodeUnissued::Lease));
+    }
+    Ok(filed)
+}
+
 /// Files a decode call's pick under `lease`, the pair's own lease, and
 /// tells the engine, under one hold of the file: the decode side on the
 /// pick's first decode, under the request's session of the decode phase,
@@ -1376,6 +1486,10 @@ pub(crate) fn decide_decode(
 /// verdict, in place of the one its first decision stated. The side's
 /// lease comes with its issue's count, for an answer that does not leave
 /// ([`MemoryStore::unissue_decode`]). `None` for a shed, which files none.
+///
+/// A pick that is no member of the store is issued nothing, as a single's
+/// is filed nothing ([`issue`]), behind the lease's own test
+/// ([`filed_decode`]).
 ///
 /// The engine told is the one of the lease's own generation ([`issuing`]):
 /// behind a reload the engine of this instant decided the side, and of
@@ -1386,7 +1500,8 @@ pub(crate) fn decide_decode(
 ///
 /// # Errors
 ///
-/// [`DecodeRefused`]: the lease moved since the call's first test.
+/// [`DecodeUnissued`]: the lease moved since the call's first test, or
+/// the pick is no member of the store.
 pub(crate) fn issue_decode(
     store: &MemoryStore,
     world: &StoreSnapshot,
@@ -1394,7 +1509,7 @@ pub(crate) fn issue_decode(
     lease: LeaseId,
     decision: &Decision,
     (session, tokens): (Session, u32),
-) -> Result<Option<(Lease, DecodeIssue)>, DecodeRefused> {
+) -> Result<Option<(Lease, DecodeIssue)>, DecodeUnissued> {
     // Each target of the decode decided again names its decode.
     let named = decision
         .pick()
@@ -1417,9 +1532,13 @@ pub(crate) fn issue_decode(
         tokens,
         target_index: 0,
     };
-    let slot = world
-        .booked_of(chosen.decode_id)
-        .or_else(|| store.filed_slot(chosen.decode_id));
+    // The decode's slot as a single's is found. A decode that is no member
+    // of the store is issued nothing, behind the lease's own test
+    // ([`filed_decode`]).
+    let slot = match world.booked_of(chosen.decode_id) {
+        found @ Some(_) => found,
+        None => filed_decode(store, taken, lease, chosen.decode_id)?,
+    };
     let told = |lease: &Lease| {
         let Some(engine) = issuing(world, lease) else {
             return;
@@ -1441,7 +1560,7 @@ pub(crate) fn issue_decode(
         }
     };
     let issued = store.issue_decided_decode(taken.gateway, lease, (side, slot), taken.now, told);
-    issued.map(Some)
+    issued.map(Some).map_err(DecodeUnissued::Lease)
 }
 
 #[cfg(test)]
