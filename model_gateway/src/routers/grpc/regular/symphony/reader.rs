@@ -121,7 +121,7 @@ pub(super) fn assignment(
 /// table; a request that asks for neither reads with the shared table itself. A `tool_choice` of
 /// `none` asks for no variant: the table keeps its calls and the reader drops them
 /// ([`Assignment::forbids_calls`]).
-pub(super) fn asked(format: Arc<Format>, no_calls: bool, no_reasoning: bool) -> Arc<Format> {
+pub(crate) fn asked(format: Arc<Format>, no_calls: bool, no_reasoning: bool) -> Arc<Format> {
     if !no_calls && !no_reasoning {
         return format;
     }
