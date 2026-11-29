@@ -4,7 +4,7 @@
 //! pipeline (`InputMessage`) funnel into the shared processing core; only the
 //! detection and extraction differ, because the input message types differ.
 
-use std::sync::Arc;
+use std::{num::NonZeroU16, sync::Arc};
 
 use llm_multimodal::{ImageDetail, MediaContentPart};
 use openai_protocol::{
@@ -88,18 +88,30 @@ fn extract_media_parts(messages: &[ChatMessage]) -> Vec<MediaContentPart> {
     parts
 }
 
-/// The rate a chat request states for sampling its video clips, in frames per
-/// second: `media_io_kwargs.video.fps`, an engine extension carried in the
-/// request's passthrough fields. A value that is no number inside the range a
-/// part's own rate is held to is no rate: the clips are sampled as if the key
-/// were absent, and the request is not refused for it.
-fn request_video_sample_fps(other: &Map<String, Value>) -> Option<f64> {
-    other
-        .get("media_io_kwargs")?
-        .get("video")?
-        .get("fps")?
-        .as_f64()
-        .filter(|fps| llm_multimodal::sample_fps_in_range(*fps))
+/// What a chat request states for sampling its video clips, the rate and then
+/// the count of frames: `fps` (frames per second) and `num_frames` of
+/// `media_io_kwargs.video`, an engine extension carried in the request's
+/// passthrough fields. A rate that is no number inside the range a part's own
+/// rate is held to is no rate, and a count that is no whole number from 1 to
+/// 65,535 is no count: the clips are sampled as if that word were absent, and
+/// the request is not refused for it.
+fn request_video_words(other: &Map<String, Value>) -> (Option<f64>, Option<NonZeroU16>) {
+    let Some(video) = other
+        .get("media_io_kwargs")
+        .and_then(|words| words.get("video"))
+    else {
+        return (None, None);
+    };
+    (
+        video
+            .get("fps")
+            .and_then(Value::as_f64)
+            .filter(|fps| llm_multimodal::sample_fps_in_range(*fps)),
+        video
+            .get("num_frames")
+            .and_then(Value::as_u64)
+            .and_then(|count| NonZeroU16::new(u16::try_from(count).ok()?)),
+    )
 }
 
 /// The long-side caps a chat request states for its image and video parts
@@ -137,15 +149,13 @@ fn request_long_sides(other: &Map<String, Value>) -> (Option<u32>, Option<u32>) 
 
 /// Build the canonical ordered media plan for Chat Completions input, from
 /// the request's messages and its passthrough fields: a plan that holds a
-/// video part carries the rate the request states for its clips
-/// ([`request_video_sample_fps`]), a plan that holds an image or a video part
-/// the long-side caps it states for them ([`request_long_sides`]), and no
-/// other plan reads either key.
+/// video part carries the rate and the count of frames the request states
+/// for its clips ([`request_video_words`]), a plan that holds an image or a
+/// video part the long-side caps it states for them
+/// ([`request_long_sides`]), and no other plan reads either key.
 pub(crate) fn media_plan_chat(messages: &[ChatMessage], other: &Map<String, Value>) -> MediaPlan {
-    MediaPlan::new(extract_media_parts(messages)).with_request_words(
-        || request_video_sample_fps(other),
-        || request_long_sides(other),
-    )
+    MediaPlan::new(extract_media_parts(messages))
+        .with_request_words(|| request_video_words(other), || request_long_sides(other))
 }
 
 /// Parse OpenAI detail string to multimodal ImageDetail enum.
