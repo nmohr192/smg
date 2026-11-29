@@ -580,3 +580,504 @@ mod shm_lifecycle {
         );
     }
 }
+
+/// The prepared-input handoff: its plan, its job and what both read.
+mod prepared_input_plan {
+    use axum::http::StatusCode;
+    use openai_protocol::worker::WorkerStatus;
+    use prost::Message;
+    use smg_grpc_client::common_proto as common;
+    use smg_worker::{
+        identity::basic::{ConnectionMode, RuntimeType},
+        test_support::no_health_check,
+    };
+
+    use super::super::*;
+    use crate::{
+        config::types::PdPairingMode,
+        routers::{
+            common::snapshot::WorkerRegistry,
+            error::extract_error_code_from_response,
+            grpc::{backend_client::BasicWorkerBuilder, context::EncodeWorkerAssignment},
+        },
+        server::health::prepared_pipeline_ready as pipeline_ready,
+    };
+
+    fn worker_with_contract(
+        role: &str,
+        runtime: RuntimeType,
+        update: impl FnOnce(&mut proto::Capabilities),
+    ) -> Arc<dyn Worker> {
+        let worker_type = match role {
+            "encoder" => WorkerType::Encode,
+            "prefill" => WorkerType::Prefill,
+            _ => WorkerType::Decode,
+        };
+        let mut cap = test_capability(worker_type, 1);
+        cap.bootstrap_host = "10.0.0.8".into();
+        cap.bootstrap_port = 8998;
+        cap.receive_endpoint = "10.0.0.9:5000".into();
+        cap.ready = true;
+        update(&mut cap);
+        Arc::new(
+            BasicWorkerBuilder::new(format!("grpc://{role}.service:30000"))
+                .runtime_type(runtime)
+                .connection_mode(ConnectionMode::Grpc)
+                .worker_type(worker_type)
+                .health_config(no_health_check())
+                .label(
+                    prepared_input::CAPABILITY_LABEL,
+                    serde_json::to_string(&cap).unwrap(),
+                )
+                .build(),
+        )
+    }
+
+    fn ready_workers(make: impl Fn(&str) -> Arc<dyn Worker>) -> [Arc<dyn Worker>; 3] {
+        let registry = WorkerRegistry::new();
+        ["encoder", "prefill", "decode"].map(|role| {
+            let worker = make(role);
+            let id = registry.register(Arc::clone(&worker)).unwrap();
+            registry.transition_status(&id, WorkerStatus::Ready);
+            worker
+        })
+    }
+
+    fn selection([encoder, prefill, decode]: [Arc<dyn Worker>; 3]) -> WorkerSelection {
+        WorkerSelection::Disaggregated {
+            encode_assignments: Some(vec![EncodeWorkerAssignment {
+                item_index: 0,
+                worker: encoder,
+            }]),
+            prefill,
+            decode: decode.into(),
+            runtime_type: RuntimeType::Sglang,
+        }
+    }
+
+    fn base_gen_request() -> sglang_proto::GenerateRequest {
+        sglang_proto::GenerateRequest {
+            request_id: "client".into(),
+            disaggregated_params: Some(sglang_proto::DisaggregatedParams {
+                bootstrap_host: "prefill.service".into(),
+                bootstrap_port: 8998,
+                bootstrap_room: 17,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn prepared() -> PreparedInputPlan {
+        PreparedInputPlan {
+            refs: vllm::MediaRefs {
+                items: vec![vllm::MediaRef {
+                    modality: common::Modality::Image as i32,
+                    url: "data:image/png;base64,AAAA".into(),
+                    ..Default::default()
+                }],
+            },
+            details: vec![None],
+            digest: vec![1; 32],
+            deadline: Instant::now() + Duration::from_secs(30),
+        }
+    }
+
+    #[test]
+    fn pipeline_ready_and_build_enforce_contract_and_pairing_compatibility() {
+        let ok = ready_workers(|role| worker_with_contract(role, RuntimeType::Sglang, |_| {}));
+        assert!(pipeline_ready(&ok, PdPairingMode::Lenient, false));
+        assert!(pipeline_ready(&ok, PdPairingMode::Off, false));
+
+        // Overloaded encoders remain ready when `--worker-overload-shed` is off (steering-only),
+        // matching selection's overload fallback, and report not-ready when shedding is enabled.
+        let overloaded_registry = WorkerRegistry::new();
+        for w in &ok {
+            overloaded_registry.register(Arc::clone(w)).unwrap();
+        }
+        overloaded_registry.set_worker_overloaded(&ok[0], true);
+        assert!(pipeline_ready(&ok, PdPairingMode::Lenient, false));
+        assert!(!pipeline_ready(&ok, PdPairingMode::Lenient, true));
+
+        let mismatched_kv = ready_workers(|role| {
+            worker_with_contract(role, RuntimeType::Sglang, |cap| {
+                if role == "decode" {
+                    cap.kv_backend = "nixl".into();
+                }
+            })
+        });
+        assert!(!pipeline_ready(&mismatched_kv, PdPairingMode::Off, false));
+        assert_eq!(
+            prepared()
+                .job(&mut base_gen_request(), &selection(mismatched_kv))
+                .err()
+                .unwrap()
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+
+        let mismatched_embedding = ready_workers(|role| {
+            worker_with_contract(role, RuntimeType::Sglang, |cap| {
+                if role == "prefill" {
+                    cap.embedding_backend = "zmq_to_scheduler".into();
+                }
+            })
+        });
+        assert!(!pipeline_ready(
+            &mismatched_embedding,
+            PdPairingMode::Lenient,
+            false
+        ));
+    }
+
+    #[test]
+    fn native_encode_holds_encoder_load_guard_until_dropped() {
+        let triplet = ready_workers(|role| worker_with_contract(role, RuntimeType::Sglang, |_| {}));
+        let encoder = Arc::clone(&triplet[0]);
+        assert_eq!(encoder.load(), 0);
+        let plan = prepared()
+            .job(&mut base_gen_request(), &selection(triplet))
+            .unwrap();
+        assert_eq!(encoder.load(), 1);
+        drop(plan);
+        assert_eq!(encoder.load(), 0);
+    }
+
+    const IMAGE: common::Modality = common::Modality::Image;
+    const VIDEO: common::Modality = common::Modality::Video;
+
+    /// A prepared request over `media`: each reference in prompt order with
+    /// the detail it named.
+    fn prepared_over(media: &[(common::Modality, &str, Option<ImageDetail>)]) -> PreparedInputPlan {
+        PreparedInputPlan {
+            refs: vllm::MediaRefs {
+                items: media
+                    .iter()
+                    .map(|(modality, url, _)| vllm::MediaRef {
+                        modality: *modality as i32,
+                        url: (*url).into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            },
+            details: media.iter().map(|(_, _, detail)| *detail).collect(),
+            digest: vec![1; 32],
+            deadline: Instant::now() + Duration::from_secs(30),
+        }
+    }
+
+    /// Build `media` for a ready triplet and compare what goes on the wire
+    /// with `control` and `parts`. The attempt id and the time left are drawn
+    /// inside `build`: both are checked, then set to fixed values, before the
+    /// bytes are compared.
+    fn assert_wire_bytes(
+        media: &[(common::Modality, &str, Option<ImageDetail>)],
+        control: &[u8],
+        parts: &[&[u8]],
+    ) {
+        let workers = selection(ready_workers(|role| {
+            worker_with_contract(role, RuntimeType::Sglang, |_| {})
+        }));
+        let mut request = base_gen_request();
+        request.mm_inputs = Some(Box::default());
+        request.extra_mm_inputs = vec![sglang_proto::MultimodalInputs::default()];
+        let job = prepared_over(media).job(&mut request, &workers).unwrap();
+        assert_eq!(request.request_id, "client");
+        assert!(request.mm_inputs.is_none() && request.extra_mm_inputs.is_empty());
+
+        let mut built = proto::PrefillStart::decode(request.prepared_control.as_slice()).unwrap();
+        assert!((1..=30_000).contains(&built.timeout_ms));
+        assert_eq!(job.timeout.as_millis() as u64, built.timeout_ms);
+        built.timeout_ms = 1_500;
+        let binding = built.binding.as_mut().unwrap();
+        let attempt = binding.prefill_rid.strip_suffix("-p").unwrap().to_owned();
+        assert_eq!(binding.decode_rid, format!("{attempt}-d"));
+        binding.prefill_rid = "attempt-p".into();
+        binding.decode_rid = "attempt-d".into();
+        assert_eq!(built.encode_to_vec(), control);
+
+        let sent: Vec<Vec<u8>> = job
+            .requests
+            .iter()
+            .map(|part| {
+                let mut part = part.clone();
+                part.req_id = part.req_id.replacen(&attempt, "attempt", 1);
+                part.encode_to_vec()
+            })
+            .collect();
+        assert_eq!(sent, parts);
+    }
+
+    /// The control and the encode parts of one prepared request, to the byte:
+    /// images and a video with a low detail among them, images that name no
+    /// low or high detail, and a video alone.
+    #[test]
+    fn build_writes_the_control_and_the_encode_parts_to_the_byte() {
+        const A: &str = "https://example.test/a.png";
+        const C: &str = "https://example.test/c.png";
+        const D: &str = "data:image/png;base64,AAAA";
+        const V: &str = "https://example.test/v.mp4";
+        assert_wire_bytes(
+            &[
+                (IMAGE, A, Some(ImageDetail::Low)),
+                (VIDEO, V, None),
+                (IMAGE, D, Some(ImageDetail::Auto)),
+                (IMAGE, C, None),
+            ],
+            b"\x08\x01\x10\xdc\x0b\x1a\x5c\x0a\x09attempt-p\x12\x09attempt-d\x1a\x16\x0a\x0fprefill.service\x10\xa6F\x18\x11\x22\x19sglang_native_manifest_v1*\x08qwen3-vl2\x07weights\x22\x0d10.0.0.9:5000(\x030\x01",
+            &[
+                b"\x0a\x1ahttps://example.test/a.png\x0a\x1adata:image/png;base64,AAAA\x0a\x1ahttps://example.test/c.png\x12\x16attempt-p_local_part_0\x18\x02*\x0810.0.0.8:\x05\x0a\x03low:\x06\x0a\x04auto:\x00B\x05image",
+                b"\x0a\x1ahttps://example.test/v.mp4\x12\x16attempt-p_local_part_1\x18\x02 \x01*\x0810.0.0.8B\x05video",
+            ],
+        );
+        assert_wire_bytes(
+            &[(IMAGE, D, Some(ImageDetail::Auto)), (IMAGE, C, None)],
+            b"\x08\x01\x10\xdc\x0b\x1a\x5c\x0a\x09attempt-p\x12\x09attempt-d\x1a\x16\x0a\x0fprefill.service\x10\xa6F\x18\x11\x22\x19sglang_native_manifest_v1*\x08qwen3-vl2\x07weights\x22\x0d10.0.0.9:5000(\x02",
+            &[
+                b"\x0a\x1adata:image/png;base64,AAAA\x0a\x1ahttps://example.test/c.png\x12\x16attempt-p_local_part_0\x18\x01*\x0810.0.0.8B\x05image",
+            ],
+        );
+        assert_wire_bytes(
+            &[(VIDEO, V, None)],
+            b"\x08\x01\x10\xdc\x0b\x1a\x5c\x0a\x09attempt-p\x12\x09attempt-d\x1a\x16\x0a\x0fprefill.service\x10\xa6F\x18\x11\x22\x19sglang_native_manifest_v1*\x08qwen3-vl2\x07weights\x22\x0d10.0.0.9:50000\x01",
+            &[
+                b"\x0a\x1ahttps://example.test/v.mp4\x12\x16attempt-p_local_part_0\x18\x01*\x0810.0.0.8B\x05video",
+            ],
+        );
+    }
+
+    /// An encoder the gateway holds no engine connection for fails the send
+    /// with the words the encode watch reports.
+    #[tokio::test]
+    async fn dispatch_to_an_encoder_without_a_connection_says_so() {
+        let encoder: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://encoder.service:30000")
+                .worker_type(WorkerType::Encode)
+                .health_config(no_health_check())
+                .build(),
+        );
+        let job = PreparedInputJob {
+            worker: Arc::clone(&encoder),
+            requests: vec![EncodeRequest::default()],
+            timeout: Duration::from_secs(1),
+            deadline: tokio::time::Instant::now() + Duration::from_secs(1),
+            _load_guard: WorkerLoadGuard::with_key(encoder, None),
+        };
+        assert_eq!(
+            job.dispatch().await.unwrap_err(),
+            "encoder connection unavailable"
+        );
+    }
+
+    fn prepare_chat_json(
+        value: serde_json::Value,
+    ) -> Result<Option<PreparedInputPlan>, PreparedInputError> {
+        let req = Arc::new(serde_json::from_value(value).unwrap());
+        let ctx = RequestContext::for_chat(req, None, "qwen3-vl".into(), test_components());
+        plan_prepared_input(&ctx)
+    }
+
+    fn prepare_messages_json(
+        value: serde_json::Value,
+    ) -> Result<Option<PreparedInputPlan>, PreparedInputError> {
+        let req = Arc::new(serde_json::from_value(value).unwrap());
+        let ctx = RequestContext::for_messages_carrying_its_tools(
+            req,
+            None,
+            "qwen3-vl".into(),
+            test_components(),
+        );
+        plan_prepared_input(&ctx)
+    }
+
+    #[test]
+    fn prepare_supports_detail_tools_video_and_messages() {
+        let plain = prepare_chat_json(serde_json::json!({
+            "model": "qwen3-vl",
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}
+            ]}]
+        }))
+        .unwrap()
+        .unwrap();
+        let detailed = prepare_chat_json(serde_json::json!({
+            "model": "qwen3-vl",
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "https://example.test/a.png", "detail": "high"}},
+                {"type": "image_url", "image_url": {"url": "https://example.test/b.png", "detail": "low"}}
+            ]}],
+            "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+        }))
+        .unwrap()
+        .unwrap();
+        assert_ne!(plain.hashes(), detailed.hashes());
+
+        let workers = selection(ready_workers(|role| {
+            worker_with_contract(role, RuntimeType::Sglang, |_| {})
+        }));
+        let plain_encode = plain.job(&mut base_gen_request(), &workers).unwrap();
+        assert!(plain_encode.requests[0].item_options.is_empty());
+        assert_eq!(plain_encode.requests[0].modality, "image");
+        let encoded = detailed
+            .job(&mut base_gen_request(), &workers)
+            .unwrap()
+            .requests
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(
+            encoded
+                .item_options
+                .iter()
+                .map(|o| o.detail.as_str())
+                .collect::<Vec<_>>(),
+            vec!["high", "low"]
+        );
+
+        let msg_prepared = prepare_messages_json(serde_json::json!({
+            "model": "qwen3-vl",
+            "max_tokens": 32,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AQ=="}},
+                    {"type": "tool_result", "tool_use_id": "t1", "content": [
+                        {"type": "image", "source": {"type": "url", "url": "https://example.test/tool.png"}}
+                    ]}
+                ]
+            }]
+        }))
+        .unwrap()
+        .unwrap();
+        let msg_req = msg_prepared
+            .job(&mut base_gen_request(), &workers)
+            .unwrap()
+            .requests
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(
+            msg_req.mm_items,
+            vec![
+                "data:image/png;base64,AQ==",
+                "https://example.test/tool.png"
+            ]
+        );
+
+        // Text-only requests (even with n > 1) bypass prepared-input completely.
+        assert!(prepare_chat_json(serde_json::json!({
+            "model": "qwen3-vl",
+            "n": 2,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap()
+        .is_none());
+
+        let multi_n = prepare_chat_json(serde_json::json!({
+            "model": "qwen3-vl",
+            "n": 3,
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}
+            ]}]
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(multi_n.refs.items.len(), 1);
+
+        let sixty_four: Vec<_> = (0..64)
+            .map(|i| serde_json::json!({"type": "image_url", "image_url": {"url": format!("https://example.test/{i}.png")}}))
+            .collect();
+        let many_images = prepare_chat_json(serde_json::json!({
+            "model": "qwen3-vl",
+            "messages": [{"role": "user", "content": sixty_four}]
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(many_images.refs.items.len(), 64);
+
+        let video_only = prepare_chat_json(serde_json::json!({
+            "model": "qwen3-vl",
+            "messages": [{"role": "user", "content": [
+                {"type": "video_url", "video_url": {"url": "https://example.test/clip.mp4"}}
+            ]}]
+        }))
+        .unwrap()
+        .unwrap();
+        let mut video_gen = base_gen_request();
+        let video_enc = video_only.job(&mut video_gen, &workers).unwrap();
+        let video_ctrl =
+            proto::PrefillStart::decode(video_gen.prepared_control.as_slice()).unwrap();
+        assert_eq!((video_ctrl.image_count, video_ctrl.video_count), (0, 1));
+        assert_eq!(video_enc.requests.len(), 1);
+        assert_eq!(
+            (
+                video_enc.requests[0].modality.as_str(),
+                video_enc.requests[0].num_parts,
+                video_enc.requests[0].part_idx
+            ),
+            ("video", 1, 0)
+        );
+
+        let mixed = prepare_chat_json(serde_json::json!({
+            "model": "qwen3-vl",
+            "messages": [{"role": "user", "content": [
+                {"type": "video_url", "video_url": {"url": "https://example.test/clip.mp4"}},
+                {"type": "image_url", "image_url": {"url": "https://example.test/a.png", "detail": "high"}}
+            ]}]
+        }))
+        .unwrap()
+        .unwrap();
+        let mut mixed_gen = base_gen_request();
+        let mixed_enc = mixed.job(&mut mixed_gen, &workers).unwrap();
+        let mixed_ctrl =
+            proto::PrefillStart::decode(mixed_gen.prepared_control.as_slice()).unwrap();
+        assert_eq!((mixed_ctrl.image_count, mixed_ctrl.video_count), (1, 1));
+        assert_eq!(mixed_enc.requests.len(), 2);
+        assert_eq!(
+            (
+                mixed_enc.requests[0].modality.as_str(),
+                mixed_enc.requests[0].part_idx,
+                mixed_enc.requests[0].num_parts,
+                mixed_enc.requests[0].item_options.len()
+            ),
+            ("image", 0, 2, 1)
+        );
+        assert_eq!(
+            (
+                mixed_enc.requests[1].modality.as_str(),
+                mixed_enc.requests[1].part_idx,
+                mixed_enc.requests[1].num_parts,
+                mixed_enc.requests[1].item_options.len()
+            ),
+            ("video", 1, 2, 0)
+        );
+
+        for (bad, expect_capability) in [
+            (
+                serde_json::json!({"model": "qwen3-vl", "return_hidden_states": true, "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}]}]}),
+                true,
+            ),
+            (
+                serde_json::json!({"model": "qwen3-vl", "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": " https://example.test/a.png"}}]}]}),
+                false,
+            ),
+            (
+                serde_json::json!({"model": "qwen3-vl", "messages": [{"role": "user", "content": [{"type": "video_url", "video_url": {"url": "https://example.test/a.mp4", "fps": 2.0}}]}]}),
+                false,
+            ),
+            (
+                serde_json::json!({"model": "qwen3-vl", "messages": [{"role": "user", "content": [{"type": "audio_url", "audio_url": {"url": "https://example.test/a.wav"}}]}]}),
+                true,
+            ),
+        ] {
+            let err = prepare_chat_json(bad).err().unwrap();
+            let resp = err.into_response();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let code = extract_error_code_from_response(&resp);
+            if expect_capability {
+                assert_eq!(code, "sglang_epd_capability");
+            } else {
+                assert_ne!(code, "sglang_epd_capability");
+            }
+        }
+    }
+}

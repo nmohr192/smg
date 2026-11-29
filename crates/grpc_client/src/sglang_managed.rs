@@ -1,7 +1,15 @@
 //! Strict, versioned managed EPD control contract; independent of MediaIdentity v1.
 
+use std::time::Duration;
+
 use prost::Message;
+use smg_worker::pd::prepared_input;
 use tonic::Status;
+
+use crate::{
+    sglang_encoder_proto::{EncodeRequest, ImageOption},
+    sglang_proto::{DisaggregatedParams, GenerateRequest},
+};
 
 pub mod proto {
     #![allow(
@@ -14,9 +22,9 @@ pub mod proto {
 }
 
 /// Wire protocol version for managed SGLang EPD control envelopes.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = prepared_input::VERSION;
 /// Layout contract identifier exchanged between managed E, P, and D workers.
-pub const LAYOUT: &str = "sglang_native_manifest_v1";
+pub const LAYOUT: &str = prepared_input::LAYOUT;
 
 /// Limits apply before allocation/submission and never enable new modalities.
 #[derive(Debug, Clone, Copy)]
@@ -38,13 +46,7 @@ impl Default for Limits {
 
 /// Zero-allocation check for supported single-host TP topologies.
 pub fn is_valid_topology(tp_size: u32, topology_contract: &str) -> bool {
-    matches!(
-        (tp_size, topology_contract),
-        (1, "single-host-tp1")
-            | (2, "single-host-tp2")
-            | (4, "single-host-tp4")
-            | (8, "single-host-tp8")
-    )
+    prepared_input::is_valid_topology(tp_size, topology_contract)
 }
 
 /// Stamp the shared wire version, layout contract, and readiness onto capabilities.
@@ -118,6 +120,169 @@ pub fn prepared_pairing_key(cap: &proto::Capabilities) -> String {
         topology,
     ))
     .unwrap_or_default()
+}
+
+/// Detail hint an image of a prepared request named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PreparedDetail {
+    /// Written `low`.
+    Low,
+    /// Written `high`.
+    High,
+    /// Written `auto`.
+    Auto,
+}
+
+impl PreparedDetail {
+    /// The word an item option carries for this hint.
+    fn word(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::High => "high",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+/// One media item of a prepared request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PreparedMedia {
+    /// An image and the detail hint its request named, if any.
+    Image {
+        /// Address of the image.
+        url: String,
+        /// Detail hint the request named for it.
+        detail: Option<PreparedDetail>,
+    },
+    /// A video.
+    Video {
+        /// Address of the video.
+        url: String,
+    },
+}
+
+/// One attempt of a prepared request before its wire messages are built: what
+/// the gateway chose (the ids of the two requests, the time left, the
+/// rendezvous of the selected prefill and decode pair) and what the selected
+/// workers declared (the model revision, the processor contract and the
+/// bootstrap host of the prefill worker, the receive endpoint of the encoder).
+/// It is not non-exhaustive: its caller builds it by a literal.
+#[derive(Debug, Clone)]
+pub struct PreparedAttempt<'a> {
+    /// Id of the attempt's prefill request.
+    pub prefill_rid: &'a str,
+    /// Id of the attempt's decode request.
+    pub decode_rid: &'a str,
+    /// Time left of the handoff, written in whole milliseconds.
+    pub timeout: Duration,
+    /// Rendezvous the prefill and the decode request share.
+    pub rendezvous: DisaggregatedParams,
+    /// Model revision the prefill worker declared.
+    pub model_revision: String,
+    /// Processor contract the prefill worker declared.
+    pub processor_contract: String,
+    /// Bootstrap host the prefill worker declared: where the encoder ships.
+    pub prefill_host: &'a str,
+    /// Receive endpoint the encoder declared.
+    pub encoder_receive_endpoint: String,
+}
+
+impl PreparedAttempt<'_> {
+    /// Lay the attempt on its generate request and return its encode requests.
+    ///
+    /// `generation` gets the control of the attempt (this [`VERSION`], the
+    /// time left, the binding [`validate_binding`] reads, the endpoint of the
+    /// encoder, the image and video counts) and loses its own media inputs:
+    /// the encoder ships them.
+    ///
+    /// `media` holds the media of the request in prompt order. An image goes
+    /// to the image request and a video to the video request. The answer
+    /// holds one encode request a modality present, the images first; each
+    /// is named `<prefill_rid>_local_part_<index>` and says how many parts
+    /// there are. The image part carries item options only where an image
+    /// named `low` or `high`: then one option an image, the empty word for
+    /// an image that named none.
+    pub fn lay_on(
+        self,
+        generation: &mut GenerateRequest,
+        media: impl IntoIterator<Item = PreparedMedia>,
+    ) -> Vec<EncodeRequest> {
+        let (mut image_urls, mut image_details, mut video_urls) =
+            (Vec::new(), Vec::new(), Vec::new());
+        for item in media {
+            match item {
+                PreparedMedia::Image { url, detail } => {
+                    image_urls.push(url);
+                    image_details.push(detail);
+                }
+                PreparedMedia::Video { url } => video_urls.push(url),
+            }
+        }
+        let image_count = image_urls.len() as u32;
+        let video_count = video_urls.len() as u32;
+        let num_parts = u32::from(!image_urls.is_empty()) + u32::from(!video_urls.is_empty());
+        let mut requests = Vec::with_capacity(num_parts as usize);
+        let push_part = |requests: &mut Vec<EncodeRequest>,
+                         modality: &str,
+                         mm_items: Vec<String>,
+                         item_options: Vec<ImageOption>| {
+            let part_idx = requests.len() as u32;
+            requests.push(EncodeRequest {
+                req_id: format!("{}_local_part_{part_idx}", self.prefill_rid),
+                mm_items,
+                num_parts,
+                part_idx,
+                prefill_host: self.prefill_host.to_owned(),
+                embedding_port: vec![],
+                item_options,
+                modality: modality.into(),
+            });
+        };
+        if !image_urls.is_empty() {
+            let has_options = image_details
+                .iter()
+                .any(|detail| matches!(detail, Some(PreparedDetail::Low | PreparedDetail::High)));
+            let item_options = if has_options {
+                image_details
+                    .iter()
+                    .map(|detail| ImageOption {
+                        detail: detail.map(PreparedDetail::word).unwrap_or_default().into(),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            push_part(&mut requests, "image", image_urls, item_options);
+        }
+        if !video_urls.is_empty() {
+            push_part(&mut requests, "video", video_urls, Vec::new());
+        }
+        generation.prepared_control = proto::PrefillStart {
+            version: VERSION,
+            timeout_ms: self.timeout.as_millis() as u64,
+            binding: Some(proto::InputBinding {
+                prefill_rid: self.prefill_rid.to_owned(),
+                decode_rid: self.decode_rid.to_owned(),
+                bootstrap: Some(proto::Bootstrap {
+                    host: self.rendezvous.bootstrap_host,
+                    port: self.rendezvous.bootstrap_port as u32,
+                    room: i64::from(self.rendezvous.bootstrap_room),
+                }),
+                model_revision: self.model_revision,
+                processor_contract: self.processor_contract,
+                layout_contract: LAYOUT.into(),
+            }),
+            encoder_receive_endpoint: self.encoder_receive_endpoint,
+            image_count,
+            video_count,
+        }
+        .encode_to_vec();
+        generation.mm_inputs = None;
+        generation.extra_mm_inputs.clear();
+        requests
+    }
 }
 
 /// Require complete PD rendezvous and model contracts.
@@ -288,6 +453,8 @@ fn validate_integer_array(array: &proto::IntegerArray, max_elements: usize) -> R
 
 #[cfg(test)]
 mod tests {
+    use smg_worker::pd::prepared_input::PreparedInputCapability;
+
     use super::{proto::*, *};
 
     fn sample_binding() -> InputBinding {
@@ -338,6 +505,211 @@ mod tests {
             image_end_id: 0,
             video_token_id: 0,
         }
+    }
+
+    /// Whether the typed form of the worker crate holds a capability message
+    /// field for field. The pattern names every field of the message, so a
+    /// field added to it stops the build here until the typed form follows.
+    fn reads_alike(cap: &Capabilities, typed: &PreparedInputCapability) -> bool {
+        let Capabilities {
+            version,
+            role,
+            model_revision,
+            processor_contract,
+            layout_contract,
+            embedding_dtype,
+            kv_backend,
+            embedding_backend,
+            topology_contract,
+            bootstrap_host,
+            bootstrap_port,
+            receive_endpoint,
+            tp_size,
+            ready,
+        } = cap;
+        *version == typed.version
+            && *role == typed.role
+            && *model_revision == typed.model_revision
+            && *processor_contract == typed.processor_contract
+            && *layout_contract == typed.layout_contract
+            && *embedding_dtype == typed.embedding_dtype
+            && *kv_backend == typed.kv_backend
+            && *embedding_backend == typed.embedding_backend
+            && *topology_contract == typed.topology_contract
+            && *bootstrap_host == typed.bootstrap_host
+            && *bootstrap_port == typed.bootstrap_port
+            && *receive_endpoint == typed.receive_endpoint
+            && *tp_size == typed.tp_size
+            && *ready == typed.ready
+    }
+
+    /// The pair rule over two capability messages, asked both ways: of this
+    /// module's function over the messages, and by the road a worker's label
+    /// takes (the text a servicer writes, parsed into the typed form). The two
+    /// answer alike, or the test that asks fails here.
+    fn pair_rule(encoder: &Capabilities, worker: &Capabilities, role: &str) -> bool {
+        let typed = |cap: &Capabilities| {
+            PreparedInputCapability::parse(&serde_json::to_string(cap).unwrap()).unwrap()
+        };
+        let by_message = capabilities_compatible(encoder, worker, role);
+        assert_eq!(
+            by_message,
+            typed(encoder).serves(&typed(worker), role),
+            "the message and the typed form differ on the pair rule of a {role}"
+        );
+        by_message
+    }
+
+    fn capability(role: &str) -> Capabilities {
+        normalized_capabilities(
+            Capabilities {
+                role: role.into(),
+                model_revision: "revision-a".into(),
+                processor_contract: "processor-a".into(),
+                embedding_dtype: "float16".into(),
+                kv_backend: "mooncake".into(),
+                embedding_backend: "mooncake".into(),
+                topology_contract: "single-host-tp1".into(),
+                bootstrap_host: "10.0.0.8".into(),
+                bootstrap_port: 8998,
+                receive_endpoint: "10.0.0.9:5000".into(),
+                tp_size: 1,
+                ..Default::default()
+            },
+            true,
+        )
+    }
+
+    /// A worker holds its capability in the worker crate's typed form, read from the
+    /// label the message is written into: both readers answer one text alike, for what
+    /// a servicer serializes and for texts no servicer writes.
+    #[test]
+    fn a_capability_label_reads_alike_as_the_message_and_as_the_typed_form() {
+        let mut texts: Vec<String> = ["encoder", "prefill", "decode"]
+            .into_iter()
+            .map(|role| serde_json::to_string(&capability(role)).unwrap())
+            .collect();
+        texts.push(serde_json::to_string(&Capabilities::default()).unwrap());
+        texts.extend(
+            [
+                "{}",
+                r#" {"role":"prefill"} "#,
+                r#"{"version":1,"role":"decode","tp_size":2,"topology_contract":"single-host-tp2"}"#,
+                r#"{"role":"encoder","later":{"a":[1,2]},"ready":true}"#,
+                r#"{"ready":true,"bootstrap_port":65535,"receive_endpoint":"h:1"}"#,
+                r#"{"role":"prefill"}"#,
+                r#"{"Role":"prefill","modelRevision":"r"}"#,
+                "[]",
+                r#"[1,"encoder"]"#,
+                r#"[1,"encoder","r","p","l","d","k","e","t","h",1,"x",1,true]"#,
+                r#"[1,"encoder","r","p","l","d","k","e","t","h",1,"x",1,true,0]"#,
+                r#"["encoder",1]"#,
+                r#"{"version":"1"}"#,
+                r#"{"version":-1}"#,
+                r#"{"version":1.5}"#,
+                r#"{"version":4294967296}"#,
+                r#"{"role":7}"#,
+                r#"{"role":null}"#,
+                r#"{"ready":"true"}"#,
+                r#"{"tp_size":null}"#,
+                r#"{"bootstrap_port":[1]}"#,
+                r#"{"role":"prefill","role":"decode"}"#,
+                r#"{"role":"prefill"} x"#,
+                r#"{"role":"prefill""#,
+                "",
+                "null",
+                "7",
+                "true",
+                r#""text""#,
+            ]
+            .map(String::from),
+        );
+        let mut held = 0;
+        for text in &texts {
+            let message: Option<Capabilities> = serde_json::from_str(text).ok();
+            let typed = PreparedInputCapability::parse(text);
+            assert_eq!(message.is_some(), typed.is_some(), "{text}");
+            if let (Some(message), Some(typed)) = (&message, &typed) {
+                assert!(reads_alike(message, typed), "{text}");
+            }
+            held += usize::from(typed.is_some());
+        }
+        // Both kinds stand in the corpus: texts that hold a capability and refused ones.
+        assert!(
+            held >= 10 && texts.len() - held >= 10,
+            "{held} of {}",
+            texts.len()
+        );
+    }
+
+    #[test]
+    fn the_pair_rule_refuses_each_fact_that_differs_between_an_encoder_and_a_worker() {
+        type Change = fn(&mut Capabilities);
+        let encoder = capability("encoder");
+        assert!(pair_rule(&encoder, &capability("prefill"), "prefill"));
+        assert!(pair_rule(&encoder, &capability("decode"), "decode"));
+        assert!(!pair_rule(&encoder, &capability("prefill"), "decode"));
+        assert!(!pair_rule(
+            &capability("prefill"),
+            &capability("prefill"),
+            "prefill"
+        ));
+
+        let changes: [(&str, Change); 8] = [
+            ("version", |c| {
+                c.version = VERSION + 1;
+            }),
+            ("topology word", |c| {
+                c.topology_contract = "single-host-tp2".into();
+            }),
+            ("rank count", |c| {
+                c.tp_size = 3;
+            }),
+            ("model revision", |c| {
+                c.model_revision = "revision-b".into();
+            }),
+            ("processor contract", |c| {
+                c.processor_contract = "processor-b".into();
+            }),
+            ("layout", |c| {
+                c.layout_contract = "another-layout".into();
+            }),
+            ("embedding type", |c| {
+                c.embedding_dtype = "float32".into();
+            }),
+            ("embedding backend", |c| {
+                c.embedding_backend = "zmq_to_scheduler".into();
+            }),
+        ];
+        for (fact, change) in changes {
+            for role in ["prefill", "decode"] {
+                // A decode reads no embeddings: its embedding backend is free.
+                let free = fact == "embedding backend" && role == "decode";
+                let mut worker = capability(role);
+                change(&mut worker);
+                assert_eq!(
+                    pair_rule(&encoder, &worker, role),
+                    free,
+                    "{fact} of a {role}"
+                );
+                let mut changed = capability("encoder");
+                change(&mut changed);
+                assert_eq!(
+                    pair_rule(&changed, &capability(role), role),
+                    free,
+                    "{fact} of the encoder for a {role}"
+                );
+            }
+        }
+
+        // The facts of one worker alone are no part of the rule.
+        let mut own = capability("prefill");
+        own.kv_backend = "nixl".into();
+        own.bootstrap_host = "10.0.0.9".into();
+        own.bootstrap_port = 1;
+        own.receive_endpoint = "10.0.0.9:2".into();
+        own.ready = false;
+        assert!(pair_rule(&encoder, &own, "prefill"));
     }
 
     #[test]
@@ -410,5 +782,92 @@ mod tests {
         let last_idx = mutated_suffix.padded_ids.len() - 1;
         mutated_suffix.padded_ids[last_idx] = 999_999;
         assert!(validate_manifest(&mutated_suffix, &binding, Limits::default()).is_err());
+    }
+
+    /// Lay one fixed attempt over `media` (each reference with its detail
+    /// hint) and compare the bytes of the control and of each encode request
+    /// with `control` and `parts`.
+    fn assert_laid_bytes(media: &[PreparedMedia], control: &[u8], parts: &[&[u8]]) {
+        let attempt = PreparedAttempt {
+            prefill_rid: "attempt-p",
+            decode_rid: "attempt-d",
+            timeout: Duration::from_millis(1_500),
+            rendezvous: DisaggregatedParams {
+                bootstrap_host: "prefill.service".into(),
+                bootstrap_port: 8998,
+                bootstrap_room: 17,
+            },
+            model_revision: "weights".into(),
+            processor_contract: "qwen3-vl".into(),
+            prefill_host: "10.0.0.8",
+            encoder_receive_endpoint: "10.0.0.9:5000".into(),
+        };
+        let mut generation = GenerateRequest {
+            request_id: "client".into(),
+            mm_inputs: Some(Default::default()),
+            extra_mm_inputs: vec![Default::default()],
+            ..Default::default()
+        };
+        let sent = attempt.lay_on(&mut generation, media.iter().cloned());
+        assert_eq!(generation.request_id, "client");
+        assert!(generation.mm_inputs.is_none() && generation.extra_mm_inputs.is_empty());
+        assert_eq!(generation.prepared_control, control);
+        let laid = PrefillStart::decode(control).unwrap();
+        validate_binding(laid.binding.as_ref().unwrap()).unwrap();
+        let sent: Vec<Vec<u8>> = sent.iter().map(Message::encode_to_vec).collect();
+        assert_eq!(sent, parts);
+    }
+
+    /// The control and the encode requests of one attempt, to the byte:
+    /// images and a video with a low detail among them, images that name no
+    /// low or high detail, a video alone, and an image with a high detail.
+    /// The binding each control carries passes the validator of this module.
+    #[test]
+    fn an_attempt_lays_its_control_and_its_encode_requests_to_the_byte() {
+        const A: &str = "https://example.test/a.png";
+        const C: &str = "https://example.test/c.png";
+        const D: &str = "data:image/png;base64,AAAA";
+        const V: &str = "https://example.test/v.mp4";
+        let image = |url: &str, detail| PreparedMedia::Image {
+            url: url.to_owned(),
+            detail,
+        };
+        let video = |url: &str| PreparedMedia::Video {
+            url: url.to_owned(),
+        };
+        assert_laid_bytes(
+            &[
+                image(A, Some(PreparedDetail::Low)),
+                video(V),
+                image(D, Some(PreparedDetail::Auto)),
+                image(C, None),
+            ],
+            b"\x08\x01\x10\xdc\x0b\x1a\x5c\x0a\x09attempt-p\x12\x09attempt-d\x1a\x16\x0a\x0fprefill.service\x10\xa6F\x18\x11\x22\x19sglang_native_manifest_v1*\x08qwen3-vl2\x07weights\x22\x0d10.0.0.9:5000(\x030\x01",
+            &[
+                b"\x0a\x1ahttps://example.test/a.png\x0a\x1adata:image/png;base64,AAAA\x0a\x1ahttps://example.test/c.png\x12\x16attempt-p_local_part_0\x18\x02*\x0810.0.0.8:\x05\x0a\x03low:\x06\x0a\x04auto:\x00B\x05image",
+                b"\x0a\x1ahttps://example.test/v.mp4\x12\x16attempt-p_local_part_1\x18\x02 \x01*\x0810.0.0.8B\x05video",
+            ],
+        );
+        assert_laid_bytes(
+            &[image(D, Some(PreparedDetail::Auto)), image(C, None)],
+            b"\x08\x01\x10\xdc\x0b\x1a\x5c\x0a\x09attempt-p\x12\x09attempt-d\x1a\x16\x0a\x0fprefill.service\x10\xa6F\x18\x11\x22\x19sglang_native_manifest_v1*\x08qwen3-vl2\x07weights\x22\x0d10.0.0.9:5000(\x02",
+            &[
+                b"\x0a\x1adata:image/png;base64,AAAA\x0a\x1ahttps://example.test/c.png\x12\x16attempt-p_local_part_0\x18\x01*\x0810.0.0.8B\x05image",
+            ],
+        );
+        assert_laid_bytes(
+            &[video(V)],
+            b"\x08\x01\x10\xdc\x0b\x1a\x5c\x0a\x09attempt-p\x12\x09attempt-d\x1a\x16\x0a\x0fprefill.service\x10\xa6F\x18\x11\x22\x19sglang_native_manifest_v1*\x08qwen3-vl2\x07weights\x22\x0d10.0.0.9:50000\x01",
+            &[
+                b"\x0a\x1ahttps://example.test/v.mp4\x12\x16attempt-p_local_part_0\x18\x01*\x0810.0.0.8B\x05video",
+            ],
+        );
+        assert_laid_bytes(
+            &[image(A, Some(PreparedDetail::High))],
+            b"\x08\x01\x10\xdc\x0b\x1a\x5c\x0a\x09attempt-p\x12\x09attempt-d\x1a\x16\x0a\x0fprefill.service\x10\xa6F\x18\x11\x22\x19sglang_native_manifest_v1*\x08qwen3-vl2\x07weights\x22\x0d10.0.0.9:5000(\x01",
+            &[
+                b"\x0a\x1ahttps://example.test/a.png\x12\x16attempt-p_local_part_0\x18\x01*\x0810.0.0.8:\x06\x0a\x04highB\x05image",
+            ],
+        );
     }
 }

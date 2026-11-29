@@ -536,7 +536,7 @@ impl Bed {
                 runtime: runtime(worker).as_str(),
                 handoff: match PdProtocol::encode_handoff(runtime(worker)) {
                     Some(EncodeHandoff::PreparedInput) => {
-                        prepared_input::capability(worker.as_ref()).map(|_| "prepared_input")
+                        worker.prepared_input().map(|_| "prepared_input")
                     }
                     Some(EncodeHandoff::Push) => Some("push"),
                     Some(EncodeHandoff::Rendezvous) => Some("rendezvous"),

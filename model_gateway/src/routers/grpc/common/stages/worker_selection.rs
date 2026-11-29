@@ -19,6 +19,7 @@ use smg_worker::{
         basic::{ConnectionMode, RuntimeType, Worker, WorkerLoadGuard, WorkerType},
         sampling_defaults::DEFAULT_SAMPLING_PARAMS_LABEL,
     },
+    pd::prepared_input,
 };
 use tracing::{debug, error, warn};
 
@@ -65,7 +66,6 @@ use crate::{
                 RoutingSnapshot, WireConstraint, WorkerSelection,
             },
             multimodal::{self, pipeline_admits},
-            sglang_epd as prepared_input,
         },
         prefill_queue_full, prefill_queue_timeout,
     },
@@ -2897,9 +2897,7 @@ impl WorkerSelectionStage {
             WireConstraint::admits(demand.wire, worker.as_ref())
                 && media.accepts(worker.as_ref())
                 && match PdProtocol::encode_handoff(worker.metadata().spec.runtime_type) {
-                    Some(EncodeHandoff::PreparedInput) => {
-                        prepared_input::capability(worker.as_ref()).is_some()
-                    }
+                    Some(EncodeHandoff::PreparedInput) => worker.prepared_input().is_some(),
                     Some(EncodeHandoff::Push) => ec_role(worker.as_ref(), "ec_producer"),
                     Some(EncodeHandoff::Rendezvous) => !media.media_refs,
                     None => false,
@@ -6141,7 +6139,10 @@ mod tests {
     /// A mismatched P must not hide a usable E/P/D pipeline, even with pairing disabled.
     #[tokio::test]
     async fn prepared_epd_filters_encoder_contract_before_pair_selection() {
-        use crate::routers::grpc::sglang_epd::test_capability;
+        use crate::{
+            routers::grpc::common::stages::encode::test_capability,
+            server::health::prepared_pipeline_ready,
+        };
 
         let registry = Arc::new(WorkerRegistry::new());
         for (port, role, backend) in [
@@ -6242,16 +6243,12 @@ mod tests {
             }
         }
         let workers = registry.get_all();
-        assert!(prepared_input::pipeline_ready(
-            &workers,
-            Default::default(),
-            false
-        ));
+        assert!(prepared_pipeline_ready(&workers, Default::default(), false));
         let mismatched: Vec<_> = workers
             .into_iter()
             .filter(|w| !w.url().ends_with(":8962"))
             .collect();
-        assert!(!prepared_input::pipeline_ready(
+        assert!(!prepared_pipeline_ready(
             &mismatched,
             Default::default(),
             false
@@ -12430,7 +12427,7 @@ mod tests {
         WorkerSelectionStage,
         Vec<Arc<dyn Worker>>,
     ) {
-        use crate::routers::grpc::sglang_epd::test_capability;
+        use crate::routers::grpc::common::stages::encode::test_capability;
 
         let registry = Arc::new(WorkerRegistry::new());
         registry.set_overload_shed(overload_shed);

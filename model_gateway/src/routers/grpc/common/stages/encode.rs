@@ -13,44 +13,73 @@
 //!   an image anchor, the encoders its images fan out to) and the consumer
 //!   destination its transfers go to, and refuses what the handoff cannot
 //!   carry; request execution runs that encode call before the
-//!   prefill/decode dispatch.
+//!   prefill/decode dispatch;
+//! - a prepared-input handoff: its plan is made ahead of preparation
+//!   ([`plan_prepared_input`], which the pipeline calls behind its switch),
+//!   so its refusals answer before tokenization and selection; the stage
+//!   itself only refuses a selection that names the handoff without that
+//!   plan, and request execution builds one job an attempt
+//!   ([`PreparedInputPlan::job`]) and starts it with the prefill/decode
+//!   dispatch.
 //!
 //! Also owns the rendezvous items' assembly and transport-specific tensor
 //! payloads; the sends to the encode workers live in the backend layer.
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use axum::response::Response;
+use llm_multimodal::{ImageDetail, MediaContentPart};
 use rand::RngExt;
+use sha2::{Digest, Sha256};
+#[cfg(test)]
+use smg_grpc_client::sglang_managed::proto;
 use smg_grpc_client::{
-    common_proto, tokenspeed_encoder::tokenspeed_encoder_proto as tokenspeed_encoder,
+    common_proto,
+    sglang_encoder_proto::EncodeRequest,
+    sglang_managed::{Limits, PreparedAttempt, PreparedDetail, PreparedMedia},
+    sglang_proto,
+    tokenspeed_encoder::tokenspeed_encoder_proto as tokenspeed_encoder,
+    vllm_proto as vllm,
 };
-use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerLoadGuard};
+#[cfg(test)]
+use smg_worker::identity::basic::WorkerType;
+use smg_worker::{
+    identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerLoadGuard},
+    pd::prepared_input,
+};
 use tracing::error;
 use uuid::Uuid;
 
 use super::{helpers::bootstrap_rendezvous, pd_protocol::EncodeHandoff, PipelineStage};
+#[cfg(test)]
+use crate::routers::grpc::context;
 use crate::routers::{
     error,
     grpc::{
         backend_client::{
-            backend_client_if_initialized, send_tokenspeed_encode_frame,
+            backend_client_if_initialized, send_sglang_encode_rpc, send_tokenspeed_encode_frame,
             send_tokenspeed_encode_rpc, BackendClient,
         },
         client::GrpcClient,
-        context::{ClientSelection, EncodeOutputs, RequestContext, WorkerSelection},
+        context::{ClientSelection, EncodeOutputs, RequestContext, RequestType, WorkerSelection},
         multimodal::{
-            assemble_tokenspeed_for_encode, assembly_error_response,
+            assemble_media_refs, assemble_tokenspeed_for_encode, assembly_error_response,
+            check_forwarded_references,
             ec_push::{push_destination, ImageFanout, PushEncodePlan},
-            mm_rdma_exporter, worker_supports_ec_transfer, MultimodalIntermediate,
+            media_plan_chat, media_plan_messages, mm_rdma_exporter, worker_supports_ec_transfer,
+            MmRefsError, MultimodalIntermediate,
         },
         proto_wrapper::{
             cleanup_mm_shm_handles, cleanup_tokenspeed_items_encoder_shm,
             collect_tokenspeed_multimodal_inputs_shm_handles, stage_tokenspeed_tensor_rdma,
             EncodeItemBootstrapInfo, TokenSpeedMultimodalData, TokenSpeedMultimodalItem,
         },
+        utils::tonic_ext::TonicStatusExt,
         zmq_client::EncodeRendezvous,
     },
 };
@@ -516,6 +545,297 @@ fn backend_name(client: &BackendClient) -> &'static str {
         // OpenAI-compatible HTTP backend), and Unspecified never reach here.
         RuntimeType::External | RuntimeType::Generic | RuntimeType::Unspecified => "unknown",
     }
+}
+
+/// Bounded handoff budget for E encode, P layout export, and D admission; once D is
+/// submitted, total decode duration (streaming or buffered) follows `--grpc-request-timeout-secs`.
+const PREPARED_INPUT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Maximum total media reference bytes accepted ahead of encoder dispatch (256 MiB encoder
+/// control budget minus 1 MiB protobuf/JSON framing headroom).
+const MAX_MEDIA_REF_BYTES: usize = 255 * 1024 * 1024;
+
+/// Failure preparing a request for SGLang managed EPD, preserving [`MmRefsError`] codes.
+#[derive(Debug)]
+pub(crate) enum PreparedInputError {
+    /// Media reference validation or assembly refusal with its own stable error code.
+    MediaRefs(MmRefsError),
+    /// SGLang EPD capability or payload-budget refusal.
+    Capability(tonic::Status),
+}
+
+impl PreparedInputError {
+    /// Convert into an HTTP response while preserving `MmRefsError` error codes.
+    pub(crate) fn into_response(self) -> Response {
+        match self {
+            Self::MediaRefs(err) => err.into_response(),
+            Self::Capability(status) => {
+                status.to_http_error("sglang_epd_capability", status.message().to_owned())
+            }
+        }
+    }
+}
+
+/// Validated media references, standard OpenAI image detail options, routing digest,
+/// and handoff deadline captured ahead of preparation for one SGLang EPD request.
+#[derive(Clone)]
+pub(crate) struct PreparedInputPlan {
+    refs: vllm::MediaRefs,
+    details: Vec<Option<ImageDetail>>,
+    digest: Vec<u8>,
+    deadline: Instant,
+}
+
+/// Only media enters prepared-input; text keeps ordinary Generate semantics.
+pub(crate) fn plan_prepared_input(
+    ctx: &RequestContext,
+) -> Result<Option<PreparedInputPlan>, PreparedInputError> {
+    let (plan, unsupported_flags) = match &ctx.input.request_type {
+        RequestType::Chat(body) => (
+            media_plan_chat(&body.messages, &body.other),
+            body.session_params.is_some() || body.return_hidden_states,
+        ),
+        RequestType::Messages(body) => (media_plan_messages(&body.messages), false),
+        _ => return Ok(None),
+    };
+    if plan.is_empty() {
+        return Ok(None);
+    }
+    let mut details = Vec::with_capacity(plan.parts().len());
+    for part in plan.parts() {
+        match part {
+            MediaContentPart::ImageUrl { detail, .. }
+            | MediaContentPart::ImageBase64 { detail, .. } => details.push(*detail),
+            MediaContentPart::AudioUrl { .. }
+            | MediaContentPart::AudioBase64 { .. }
+            | MediaContentPart::AudioData { .. } => {
+                return Err(PreparedInputError::Capability(
+                    tonic::Status::invalid_argument("backend sglang does not support audio inputs"),
+                ))
+            }
+            _ => details.push(None),
+        }
+    }
+    let max_items = Limits::default().images;
+    if unsupported_flags || details.len() > max_items {
+        return Err(PreparedInputError::Capability(tonic::Status::invalid_argument(format!(
+            "prepared-input requires at most {max_items} media items without session params or hidden states"
+        ))));
+    }
+    check_forwarded_references(&plan).map_err(PreparedInputError::MediaRefs)?;
+    let refs = assemble_media_refs(&plan).map_err(PreparedInputError::MediaRefs)?;
+    // The prepared-input wire carries a reference's URL and detail alone:
+    // an item's per-item hints have no field there, so a hinted request is
+    // refused, never served unsized.
+    if refs.items.iter().any(vllm::MediaRef::has_item_hints) {
+        return Err(PreparedInputError::MediaRefs(MmRefsError::HintUnsupported));
+    }
+    let mut total_bytes: usize = 0;
+    for item in &refs.items {
+        total_bytes = total_bytes.saturating_add(item.url.len());
+    }
+    if total_bytes > MAX_MEDIA_REF_BYTES {
+        return Err(PreparedInputError::Capability(
+            tonic::Status::invalid_argument(
+                "managed media references exceed the 255 MiB control payload limit",
+            ),
+        ));
+    }
+    // Hash media references and detail options into a single prompt routing key.
+    let mut hasher = Sha256::new();
+    for (item, detail) in refs.items.iter().zip(&details) {
+        hasher.update(item.modality.to_le_bytes());
+        hasher.update((item.url.len() as u64).to_le_bytes());
+        hasher.update(item.url.as_bytes());
+        hasher.update([match detail {
+            None | Some(ImageDetail::Auto) => 0,
+            Some(ImageDetail::Low) => 1,
+            Some(ImageDetail::High) => 2,
+        }]);
+    }
+    Ok(Some(PreparedInputPlan {
+        refs,
+        details,
+        digest: hasher.finalize().to_vec(),
+        deadline: Instant::now() + PREPARED_INPUT_TIMEOUT,
+    }))
+}
+
+impl PreparedInputPlan {
+    /// Whole-prompt assignment preserves occurrence order and native batching.
+    pub(crate) fn hashes(&self) -> Vec<Vec<u8>> {
+        vec![self.digest.clone()]
+    }
+
+    /// Freeze the workers already chosen by the common EPD policies and populate prepared metadata.
+    pub(crate) fn job(
+        self,
+        generation: &mut sglang_proto::GenerateRequest,
+        workers: &WorkerSelection,
+    ) -> Result<PreparedInputJob, tonic::Status> {
+        let prefill = workers
+            .prefill_worker()
+            .ok_or_else(|| tonic::Status::internal("missing P"))?;
+        let decode = workers
+            .decode_worker()
+            .ok_or_else(|| tonic::Status::internal("missing D"))?;
+        let encoder = &workers
+            .encode_assignments()
+            .and_then(|a| a.first())
+            .ok_or_else(|| tonic::Status::unavailable("missing E"))?
+            .worker;
+        let p = prefill
+            .prepared_input()
+            .ok_or_else(|| tonic::Status::unavailable("missing P capability"))?;
+        decode
+            .prepared_input()
+            .ok_or_else(|| tonic::Status::unavailable("missing D capability"))?;
+        let e = encoder
+            .prepared_input()
+            .ok_or_else(|| tonic::Status::unavailable("missing E capability"))?;
+        if !prepared_input::pipeline_fits(encoder.as_ref(), prefill.as_ref(), decode.as_ref()) {
+            return Err(tonic::Status::failed_precondition(
+                "selected prepared-input contracts differ",
+            ));
+        }
+        let remaining = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| tonic::Status::deadline_exceeded("prepared request expired"))?;
+        let attempt = Uuid::now_v7().to_string();
+        let rendezvous = generation
+            .disaggregated_params
+            .clone()
+            .ok_or_else(|| tonic::Status::internal("missing shared PD rendezvous"))?;
+        let bootstrap_room = rendezvous.bootstrap_room;
+        let prefill_rid = format!("{attempt}-p");
+        let decode_rid = format!("{attempt}-d");
+        // The wire module takes each item as an image or a video: a reference
+        // that is not a video is an image here.
+        let media = self
+            .refs
+            .items
+            .into_iter()
+            .zip(self.details)
+            .map(|(item, detail)| {
+                if item.modality == common_proto::Modality::Video as i32 {
+                    PreparedMedia::Video { url: item.url }
+                } else {
+                    PreparedMedia::Image {
+                        url: item.url,
+                        detail: detail.map(|detail| match detail {
+                            ImageDetail::Low => PreparedDetail::Low,
+                            ImageDetail::High => PreparedDetail::High,
+                            ImageDetail::Auto => PreparedDetail::Auto,
+                        }),
+                    }
+                }
+            });
+        let requests = PreparedAttempt {
+            prefill_rid: &prefill_rid,
+            decode_rid: &decode_rid,
+            timeout: remaining,
+            rendezvous,
+            model_revision: p.model_revision.clone(),
+            processor_contract: p.processor_contract.clone(),
+            prefill_host: &p.bootstrap_host,
+            encoder_receive_endpoint: e.receive_endpoint.clone(),
+        }
+        .lay_on(generation, media);
+        tracing::debug!(
+            logical_request_id = %generation.request_id,
+            prefill_rid = %prefill_rid,
+            decode_rid = %decode_rid,
+            num_parts = requests.len(),
+            bootstrap_room,
+            "Prepared EPD plan request mapping"
+        );
+        Ok(PreparedInputJob {
+            worker: Arc::clone(encoder),
+            requests,
+            timeout: remaining,
+            deadline: tokio::time::Instant::from_std(self.deadline),
+            // Hold a load guard for the full lifetime of the encode RPC so load-aware
+            // encoder policies observe in-flight encode concurrency in real time.
+            _load_guard: WorkerLoadGuard::with_key(Arc::clone(encoder), None),
+        })
+    }
+}
+
+/// One prompt is assigned to one native encoder, using its cached worker connection.
+pub(crate) struct PreparedInputJob {
+    worker: Arc<dyn Worker>,
+    requests: Vec<EncodeRequest>,
+    timeout: Duration,
+    deadline: tokio::time::Instant,
+    _load_guard: WorkerLoadGuard,
+}
+
+impl PreparedInputJob {
+    /// Return the absolute handoff deadline anchored when this prepared request was built.
+    pub(crate) fn deadline(&self) -> tokio::time::Instant {
+        self.deadline
+    }
+
+    /// Send all modality encode parts concurrently to the selected SGLang encoder worker.
+    pub(crate) async fn dispatch(self) -> Result<(), String> {
+        send_sglang_encode_rpc(self.worker.as_ref(), self.requests, self.timeout).await
+    }
+}
+
+/// Build a sample managed EPD capability descriptor for unit tests.
+#[cfg(test)]
+pub(crate) fn test_capability(role: WorkerType, tp_size: u32) -> proto::Capabilities {
+    use smg_grpc_client::sglang_managed::{LAYOUT, VERSION};
+    proto::Capabilities {
+        version: VERSION,
+        role: match role {
+            WorkerType::Encode => "encoder",
+            WorkerType::Prefill => "prefill",
+            WorkerType::Decode => "decode",
+            WorkerType::Regular => panic!("expected an EPD role"),
+        }
+        .into(),
+        model_revision: "weights".into(),
+        processor_contract: "qwen3-vl".into(),
+        layout_contract: LAYOUT.into(),
+        embedding_dtype: "bfloat16".into(),
+        kv_backend: "mooncake".into(),
+        embedding_backend: "mooncake".into(),
+        topology_contract: format!("single-host-tp{tp_size}"),
+        tp_size,
+        ..Default::default()
+    }
+}
+
+/// Construct minimal `SharedComponents` for prepared-input unit tests.
+#[cfg(test)]
+pub(crate) fn test_components() -> Arc<context::SharedComponents> {
+    use llm_tokenizer::TokenizerRegistry;
+
+    use crate::{
+        config::ParserChoice,
+        routers::{
+            common::snapshot::WorkerRegistry,
+            grpc::{
+                context::SharedComponents, regular::symphony::template::Templates,
+                utils::ParserResolver,
+            },
+        },
+    };
+    let tokenizers = Arc::new(TokenizerRegistry::new());
+    Arc::new(SharedComponents {
+        templates: Arc::new(Templates::new(Arc::clone(&tokenizers))),
+        tokenizer_registry: tokenizers,
+        worker_registry: Arc::new(WorkerRegistry::new()),
+        tool_parser_factory: Default::default(),
+        reasoning_parser_factory: Default::default(),
+        parser_resolver: ParserResolver::disabled(),
+        multimodal: None,
+        tokenizer_autoload: true,
+        tokenizer_load_failures: Arc::default(),
+        parser: ParserChoice::Legacy,
+    })
 }
 
 #[cfg(test)]
